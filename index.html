@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>喵喵卡丁車</title>
+<style>
+:root{color-scheme:light;--ink:#302947;--muted:#655b79;--accent:#7447bb;--paper:#fff9f2}
+*{box-sizing:border-box}body{margin:0;background:#eee6fb;color:var(--ink);font:600 16px system-ui,sans-serif;min-height:100svh;display:grid;place-items:center;padding:12px}
+main{width:min(100%,620px);background:var(--paper);border:2px solid #fff;border-radius:28px;overflow:hidden;box-shadow:0 14px 45px #4a386029}
+header{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px 16px}h1{font-size:clamp(18px,4.8vw,27px);margin:0}
+button,input{font:inherit;border-radius:14px;min-height:44px;padding:8px 12px}button{background:var(--accent);color:white;border:0;cursor:pointer}button.alt{background:#efdefd;color:#492b74}button:disabled{opacity:.5;cursor:default}
+input{min-width:0;width:100%;border:1px solid #aa96bf;background:white;color:var(--ink);text-transform:uppercase}
+.arena{position:relative;background:#addaab}canvas{width:100%;height:auto;display:block;max-height:46svh;object-fit:contain}
+.overlay{position:absolute;inset:0;display:grid;place-items:center;background:#2c23434d;padding:8px}
+.card{width:min(100%,325px);padding:12px;background:var(--paper);border-radius:18px;text-align:center;box-shadow:0 8px 24px #1b123344}
+h2{font-size:22px;margin:0 0 6px}p{margin:5px 0;font-size:14px;color:var(--muted)}.actions{display:flex;gap:7px;margin-top:7px}.actions>*{flex:1}
+#code{font-size:24px;letter-spacing:.16em;color:var(--accent)}#status:empty{display:none}#controls{min-height:120px;display:flex;align-items:center;justify-content:space-between;gap:14px;padding:7px 16px}#hud{font-variant-numeric:tabular-nums;text-align:right;font-size:14px}
+#stick{width:clamp(85px,23vw,108px);aspect-ratio:1;flex:none;position:relative;border:2px solid #cdb1e6;border-radius:50%;background:#f1e2fa;touch-action:none;user-select:none;display:grid;place-items:center;color:#624b76}
+#stick b{position:absolute;left:50%;top:50%;width:44%;aspect-ratio:1;border-radius:50%;background:var(--accent);box-shadow:0 4px 0 #502b87;transform:translate(-50%,-50%);pointer-events:none}
+#stick span{position:absolute;top:1px;font-size:13px}#hint{max-width:195px}#resultList{margin:4px auto;text-align:left;padding-left:25px;max-width:245px;font-size:14px}#resultList:empty{display:none}@media(max-height:490px){canvas{max-height:65svh}.card{padding:7px}#controls{min-height:88px}#stick{width:75px}}
+[hidden]{display:none!important}button:focus-visible,input:focus-visible{outline:3px solid #392065;outline-offset:2px}
+</style>
+<main>
+<header><h1>🐾 喵喵卡丁車</h1><span id="hud">草莓公園 · 2 圈</span></header>
+<div class="arena">
+<canvas id="track" width="720" height="480" aria-label="草莓公園卡丁車賽道"></canvas>
+<section class="overlay" id="overlay"><div class="card">
+<h2 id="heading">草莓公園</h2>
+<p id="status" role="status"></p>
+<p id="code" hidden></p>
+<div id="menu">
+<div class="actions"><button id="host">建立房間</button><button id="solo" class="alt">單人練習</button></div>
+<form class="actions" id="join"><input id="room" maxlength="6" placeholder="6 碼房間碼" aria-label="房間碼" required pattern="[A-Za-z2-9]{6}" autocomplete="off"><button>加入</button></form>
+</div>
+<ol id="resultList"></ol>
+<div class="actions" id="roomActions" hidden><button id="start">開始比賽</button><button class="alt" id="invite">複製邀請</button></div>
+<div class="actions" id="exitActions" hidden><button class="alt" id="leave">回主畫面</button></div>
+</div></section>
+</div>
+<div id="controls"><div id="stick" role="img" aria-label="方向搖桿"><span>▲</span><b></b></div><p id="hint">搖桿前推加速、左右換線、後拉煞車。電腦也可用方向鍵。踩過黃色箭頭會加速。</p></div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js"></script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const ctx = $('track').getContext('2d');
+const colors = ['#ff7594','#9f7ce2','#ffbd49','#47cdbb'];
+const fur = ['#ffd5aa','#f7efdf','#ded0ed','#ffd987'];
+const names = ['橘喵','奶霜','芋圓','布丁'];
+const tau = 2 * Math.PI;
+const startAngle = Math.PI / 2;
+const boostPads = [{angle:1.45,lane:0.55},{angle:3.65,lane:-0.55},{angle:5.1,lane:0.45}];
+const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
+const prefix = 'm57-catkart-v1-';
+const links = new Map();
+let peer, upstream, slot = 0, roomCode = '', mode = 'menu';
+let players = [], phase = 'waiting', countdown = 0, raceTimer = 0, joinTimer = 0;
+let local, lastFrame = performance.now(), lastSend = 0;
+let stickX = 0, stickY = 0, touchId;
+const keys = new Set();
+
+function point(progress, lane = 0){
+ const angle = startAngle + progress;
+ const shape = 1 + 0.07 * Math.sin(3 * angle);
+ return [360 + (244 * shape + 41 * lane) * Math.cos(angle),
+         237 + (142 * shape + 36 * lane) * Math.sin(angle)];
+}
+function startCar(index){
+ return {index, progress:0, lane:(index - 1.5) * 0.43, speed:0, boost:0, time:null};
+}
+function roadPath(lane){
+ ctx.beginPath();
+ for(let i = 0; i <= 180; i++){
+  const [x,y] = point(tau * i / 180, lane);
+  if(i === 0) ctx.moveTo(x,y);
+  else ctx.lineTo(x,y);
+ }
+ ctx.closePath();
+}
+function disk(x,y,rx,ry,color){
+ ctx.beginPath(); ctx.ellipse(x,y,rx,ry,0,0,tau); ctx.fillStyle=color; ctx.fill();
+}
+function polygon(points,color){
+ ctx.beginPath();
+ ctx.moveTo(...points[0]);
+ for(const p of points.slice(1)) ctx.lineTo(...p);
+ ctx.closePath(); ctx.fillStyle=color; ctx.fill();
+}
+function scenery(){
+ const bg = document.createElement('canvas');
+ bg.width = 720; bg.height = 480;
+ ctx.fillStyle='#bfe2ae'; ctx.fillRect(0,0,720,480);
+ for(let i=0;i<88;i++){
+  const x=(i*151+19)%720, y=(i*67+24)%480;
+  disk(x,y,4,2,i%4===0?'#fff0b4':'#a7d598');
+ }
+ roadPath(0); ctx.strokeStyle='#8ab081'; ctx.lineWidth=94; ctx.stroke();
+ roadPath(0); ctx.strokeStyle='#fff2d5'; ctx.lineWidth=85; ctx.stroke();
+ roadPath(0); ctx.strokeStyle='#5e537e'; ctx.lineWidth=75; ctx.stroke();
+ for(const lane of [-0.82,0.82]){
+  roadPath(lane); ctx.strokeStyle='#ed9faa'; ctx.lineWidth=3; ctx.stroke();
+ }
+ roadPath(0); ctx.setLineDash([12,14]); ctx.strokeStyle='#b1a5c6'; ctx.lineWidth=2; ctx.stroke(); ctx.setLineDash([]);
+ for(let r=0;r<9;r++) for(let c=0;c<2;c++){
+  ctx.fillStyle=(r+c)%2?'#503d65':'#fff4e7'; ctx.fillRect(352+8*c,332+8*r,8,8);
+ }
+ for(const pad of boostPads){
+  const [x,y]=point(pad.angle,pad.lane), [nx,ny]=point(pad.angle+0.013,pad.lane);
+  ctx.save(); ctx.translate(x,y); ctx.rotate(Math.atan2(ny-y,nx-x));
+  for(const shift of [-9,4]) polygon([[shift-4,-10],[shift+7,0],[shift-4,10]],'#ffce5a');
+  ctx.restore();
+ }
+ for(const [x,y,size] of [[58,60,23],[652,64,25],[654,416,20],[73,414,23],[240,205,26],[483,226,23],[263,294,16],[456,284,18]]){
+  disk(x,y+7,size,12,'#91bd85');
+  disk(x,y,size,size*.63,'#72af83');
+  disk(x-4,y-6,size*.66,size*.48,'#83c48f');
+ }
+ disk(361,219,30,22,'#ed7389');
+ polygon([[341,202],[359,207],[378,200],[364,214]],'#528a67');
+ for(const [x,y] of [[349,217],[366,222],[358,230],[374,213]]) disk(x,y,1.7,2.8,'#ffe3a7');
+ ctx.fillStyle='#4a5261'; ctx.textAlign='center'; ctx.font='bold 19px system-ui'; ctx.fillText('草莓公園',360,267);
+ bg.getContext('2d').drawImage($('track'),0,0);
+ return bg;
+}
+const background = scenery();
+
+function drawCar(car, mine){
+ const [x,y]=point(car.progress,car.lane), [nx,ny]=point(car.progress+0.012,car.lane);
+ ctx.save(); ctx.translate(x,y); ctx.rotate(Math.atan2(ny-y,nx-x)+Math.PI/2);
+ disk(2,4,14,18,'#28213c66');
+ for(const side of [-1,1]) for(const end of [-1,1]) disk(side*11,end*10,4,6,'#322945');
+ disk(0,0,12,17,colors[car.index]);
+ disk(0,-11,8,3,'#fff5e8');
+ if(car.boost>0) polygon([[-5,13],[5,13],[0,26]],'#ffe584');
+ ctx.restore();
+ ctx.save(); ctx.translate(x,y-4);
+ for(const side of [-1,1]) polygon([[side*3,-4],[side*8,-8],[side*8,1]],fur[car.index]);
+ disk(0,0,9,6.5,fur[car.index]);
+ for(const side of [-1,1]) disk(side*3,-.3,1,1.4,'#392c42');
+ disk(0,2,1.2,.9,'#c87583');
+ if(mine){ctx.strokeStyle='#fff';ctx.lineWidth=2;ctx.beginPath();ctx.arc(0,4,20,0,tau);ctx.stroke();}
+ ctx.restore();
+}
+
+function resetStick(){
+ touchId=undefined; stickX=stickY=0; $('stick').querySelector('b').style.transform='';
+}
+function moveStick(event){
+ const rect=$('stick').getBoundingClientRect();
+ const range=rect.width*.32;
+ const x=(event.clientX-rect.left-rect.width/2)/range;
+ const y=(event.clientY-rect.top-rect.height/2)/range;
+ const scale=Math.max(1,Math.hypot(x,y));
+ stickX=x/scale; stickY=-y/scale;
+ $('stick').querySelector('b').style.transform='translate(calc(-50% + '+stickX*range+'px),calc(-50% - '+stickY*range+'px))';
+}
+$('stick').addEventListener('pointerdown',event=>{
+ if(touchId!==undefined) return;
+ touchId=event.pointerId; $('stick').setPointerCapture(touchId); moveStick(event);
+});
+$('stick').addEventListener('pointermove',event=>{if(event.pointerId===touchId) moveStick(event)});
+for(const event of ['pointerup','pointercancel','lostpointercapture']){
+ $('stick').addEventListener(event,e=>{if(e.pointerId===touchId) resetStick()});
+}
+window.addEventListener('keydown',event=>{
+ if(!['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(event.key)||phase!=='racing') return;
+ event.preventDefault();keys.add(event.key);
+});
+window.addEventListener('keyup',event=>keys.delete(event.key));
+window.addEventListener('blur',()=>{keys.clear();resetStick()});
+
+function advance(dt, now){
+ if(local.time!==null) return;
+ const steer=clamp(stickX+Number(keys.has('ArrowRight'))-Number(keys.has('ArrowLeft')),-1,1);
+ const throttle=clamp(stickY+Number(keys.has('ArrowUp'))-Number(keys.has('ArrowDown')),-1,1);
+ const oldAngle=local.progress%tau;
+ local.lane=clamp(local.lane+steer*dt*(0.7+local.speed),-1.04,1.04);
+ local.boost=Math.max(0,local.boost-dt);
+ const limit=(local.boost>0?1.56:1.06)*(Math.abs(local.lane)>.87?.58:1);
+ const target=throttle>0.08?limit*(0.38+0.62*throttle):0;
+ const rate=throttle<-.12?3.6:1.65;
+ local.speed+=clamp(target-local.speed,-rate*dt,rate*dt);
+ local.progress=Math.min(2*tau,local.progress+local.speed*dt);
+ for(const pad of boostPads){
+  if(oldAngle<=pad.angle && oldAngle+local.speed*dt>pad.angle && Math.abs(local.lane-pad.lane)<.38) local.boost=1.4;
+ }
+ if(local.progress>=2*tau) local.time=Math.max(0,(now-countdown)/1000);
+}
+
+function validCar(data,index){
+ if(!data || typeof data!=='object') return null;
+ const {progress,lane,speed,boost,time}=data;
+ if(![progress,lane,speed,boost].every(Number.isFinite)||!(time===null||Number.isFinite(time))) return null;
+ return {index,progress:clamp(progress,0,2*tau),lane:clamp(lane,-1.04,1.04),speed:clamp(speed,0,1.56),boost:clamp(boost,0,1.4),time:time===null?null:clamp(time,0,90)};
+}
+function send(connection,message){if(connection?.open) connection.send(message)}
+function broadcast(message){for(const link of links.values()) send(link,message)}
+function roomPlayers(){return [startCar(0), ...Array.from(links.keys(),startCar)]}
+function syncRoom(){
+ players=roomPlayers(); status('目前 '+players.length+'／4 位車手。把房間碼分享給朋友。');
+ broadcast({type:'room',slots:players.map(car=>car.index)});
+}
+function status(message){$('status').textContent=message}
+function menu(message=''){
+ clearTimeout(joinTimer); clearTimeout(raceTimer);
+ const oldPeer=peer; peer=undefined; upstream=undefined; links.clear();
+ if(oldPeer) oldPeer.destroy();
+ mode='menu';phase='waiting';players=[];local=null;slot=0;resetStick();keys.clear();
+ $('heading').textContent='草莓公園';$('overlay').hidden=false;$('menu').hidden=false;
+ $('code').hidden=true;$('roomActions').hidden=true;$('exitActions').hidden=true;
+ $('resultList').replaceChildren();$('hud').textContent='草莓公園 · 2 圈';
+ $('invite').hidden=false;$('start').textContent='開始比賽';status(message);
+}
+function lobby(){
+ $('heading').textContent='好友房間';$('menu').hidden=true;$('exitActions').hidden=false;
+ $('roomActions').hidden=false;$('start').hidden=mode!=='host';$('code').textContent=roomCode;$('code').hidden=false;
+}
+function failConnection(instance,message){if(peer===instance) menu(message)}
+function openPeer(role,code){
+ if(typeof Peer!=='function'){status('連線元件未載入，請重新整理，或先單人練習。');return}
+ mode=role;roomCode=code;
+ $('menu').hidden=true;$('exitActions').hidden=false;status('正在連線…');
+ const instance=role==='host'?new Peer(prefix+code):new Peer();
+ peer=instance;
+ joinTimer=setTimeout(()=>failConnection(instance,'連線逾時，請確認房主在線，或換個網路再試。'),18000);
+ instance.on('error',error=>{
+  if(error.type==='peer-unavailable') failConnection(instance,'找不到房間。請確認房間碼及房主仍開著網頁。');
+  else failConnection(instance,'連線失敗，請重試。');
+ });
+ instance.on('open',()=>{
+  if(peer!==instance) return;
+  if(role==='host'){
+   clearTimeout(joinTimer);lobby();syncRoom();
+  }else attachGuest(instance.connect(prefix+code,{reliable:true}),instance);
+ });
+ if(role==='host') instance.on('connection',connection=>{
+  connection.on('open',()=>{
+   if(peer!==instance) return connection.close();
+   const index=[1,2,3].find(i=>!links.has(i));
+   if(!index||phase!=='waiting'){send(connection,{type:'reject'});setTimeout(()=>connection.close(),350);return}
+   links.set(index,connection);send(connection,{type:'welcome',index});syncRoom();
+   connection.on('data',message=>{
+    if(phase!=='racing'||message?.type!=='car') return;
+    const car=validCar(message.car,index);
+    const position=players.findIndex(item=>item.index===index);
+    if(car&&position>=0&&players[position].time===null) players[position]=car;
+   });
+   connection.on('close',()=>{
+    if(peer!==instance||links.get(index)!==connection) return;
+    links.delete(index);
+    if(phase==='waiting') syncRoom();
+    else if(phase==='racing') {
+     if(players.find(car=>car.index===index)?.time===null) players=players.filter(car=>car.index!==index);
+     checkFinish();
+    }
+   });
+  });
+ });
+}
+function attachGuest(connection,instance){
+ upstream=connection;
+ connection.on('data',message=>{
+  if(peer!==instance||!message) return;
+  switch(message.type){
+   case 'reject': menu('房間已滿或比賽已開始，請房主另開一局。'); break;
+   case 'welcome':
+    if(![1,2,3].includes(message.index)) return;
+    slot=message.index; clearTimeout(joinTimer); lobby(); status('等待房主開始…'); break;
+   case 'room':
+    if(!slot||!Array.isArray(message.slots)) return;
+    players=message.slots.filter(i=>[0,1,2,3].includes(i)).map(startCar);
+    status('目前 '+players.length+'／4 位車手，等待房主開始。'); break;
+   case 'start':
+    if(slot&&phase!=='racing') beginRace(); break;
+   case 'state':
+    if(phase==='racing') receiveCars(message.cars); break;
+   case 'finish':
+    if(phase==='racing'){receiveCars(message.cars);showResults();} break;
+  }
+ });
+ connection.on('close',()=>failConnection(instance,'房主已離開或連線中斷。'));
+ connection.on('error',()=>failConnection(instance,'無法與房主連線，可試試改用同一個 Wi-Fi。'));
+}
+function receiveCars(cars){
+ if(!Array.isArray(cars)) return;
+ players=cars.slice(0,4).map(car=>[0,1,2,3].includes(car?.index)?validCar(car,car.index):null).filter(Boolean);
+}
+function beginRace(){
+ if(mode==='host') {players=roomPlayers();broadcast({type:'start'});}
+ if(mode==='solo') players=[startCar(0)];
+ players=players.map(car=>startCar(car.index));
+ local=startCar(slot);phase='racing';countdown=performance.now()+3000;lastSend=0;
+ $('overlay').hidden=true;
+ if(mode!=='guest') raceTimer=setTimeout(finish,93000);
+}
+function checkFinish(){
+ if(players.length&&players.every(car=>car.time!==null)) finish();
+}
+function finish(){
+ if(phase!=='racing') return;
+ if(mode==='host') broadcast({type:'finish',cars:players});
+ showResults();
+}
+function showResults(){
+ clearTimeout(raceTimer);phase='finished';resetStick();keys.clear();
+ $('heading').textContent='比賽結束';status('');
+ $('overlay').hidden=false;$('exitActions').hidden=false;$('code').hidden=true;
+ $('roomActions').hidden=mode==='guest';$('invite').hidden=true;
+ $('start').hidden=false;$('start').textContent='再跑一局';
+ const ranked=[...players].sort((a,b)=>(a.time??Infinity)-(b.time??Infinity)||b.progress-a.progress);
+ $('resultList').replaceChildren(...ranked.map(car=>{
+  const item=document.createElement('li');
+  item.textContent=names[car.index]+(car.index===slot?'（你）':'')+' · '+(car.time===null?'未完賽':car.time.toFixed(2)+' 秒');
+  return item;
+ }));
+}
+function frame(now){
+ const dt=clamp((now-lastFrame)/1000,0,.05);lastFrame=now;
+ if(phase==='racing'){
+  if(now>=countdown) advance(dt,now);
+  if(mode!=='guest'){
+   players[0]=local;checkFinish();
+  }
+  if(phase==='racing'&&now-lastSend>50){
+   lastSend=now;
+   if(mode==='guest') send(upstream,{type:'car',car:local});
+   if(mode==='host') broadcast({type:'state',cars:players});
+  }
+  if(phase==='racing'){
+   const lap=Math.min(2,Math.floor(local.progress/tau)+1);
+   $('hud').textContent=now<countdown?'準備 '+Math.ceil((countdown-now)/1000):local.time!==null?'已完賽 · 等待隊友':lap+'／2 圈 · '+((now-countdown)/1000).toFixed(1)+' 秒';
+  }
+ }
+ ctx.drawImage(background,0,0);
+ const cars=players.length?players:[startCar(0),startCar(1),startCar(2),startCar(3)];
+ for(const car of cars) drawCar(car.index===slot&&phase==='racing'?local:car,car.index===slot);
+ if(phase==='racing'&&now<countdown){
+  ctx.fillStyle='#392959';ctx.textAlign='center';ctx.font='bold 52px system-ui';
+  ctx.fillText(Math.ceil((countdown-now)/1000),360,330);
+ }
+ requestAnimationFrame(frame);
+}
+function randomCode(){
+ const alphabet='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+ return Array.from(crypto.getRandomValues(new Uint8Array(6)),n=>alphabet[n%alphabet.length]).join('');
+}
+$('host').onclick=()=>{if(mode==='menu')openPeer('host',randomCode())};
+$('join').onsubmit=event=>{
+ event.preventDefault();
+ const code=$('room').value.trim().toUpperCase();
+ if(mode==='menu'&&/^[A-Z2-9]{6}$/.test(code)) openPeer('guest',code);
+};
+$('solo').onclick=()=>{
+ if(mode!=='menu')return;
+ mode='solo';$('menu').hidden=true;beginRace();
+};
+$('start').onclick=()=>{
+ if((mode==='host'||mode==='solo')&&phase!=='racing'){
+  $('resultList').replaceChildren();beginRace();
+ }
+};
+$('leave').onclick=()=>menu();
+$('invite').onclick=async()=>{
+ const url=new URL(location.href);url.searchParams.set('room',roomCode);
+ try{await navigator.clipboard.writeText(url.href);status('邀請連結已複製。');}
+ catch{status('請直接分享上方的 6 碼房間碼。');}
+};
+const invited=new URL(location.href).searchParams.get('room')?.toUpperCase();
+if(invited&&/^[A-Z2-9]{6}$/.test(invited)){$('room').value=invited;status('已填入邀請碼，點「加入」即可。');}
+requestAnimationFrame(frame);
+</script>
+</html>
